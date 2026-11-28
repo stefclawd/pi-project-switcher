@@ -2049,3 +2049,60 @@ describe("telegram transport re-arm after session switch", () => {
     }
   });
 });
+
+// ── Host (pi) version compatibility guard ─────────────────────────────────
+
+describe("host pi version guard", () => {
+  it("compares dotted versions correctly", async () => {
+    const mod: any = await import(new URL("../index.ts", import.meta.url).href);
+    expect(mod.compareVersions("0.74.0", "0.74.0")).toBe(0);
+    expect(mod.compareVersions("0.85.1", "0.74.0")).toBe(1);
+    expect(mod.compareVersions("0.74.0", "0.85.1")).toBe(-1);
+    expect(mod.compareVersions("1.7.0", "0.74.0")).toBe(1);
+    expect(mod.compareVersions("0.69.0", "0.74.0")).toBe(-1);
+    // shorter vs longer: 0.74 < 0.74.1
+    expect(mod.compareVersions("0.74", "0.74.1")).toBe(-1);
+    // prerelease sorts below the plain release (semver)
+    expect(mod.compareVersions("0.74.0-beta.1", "0.74.0")).toBe(-1);
+    expect(mod.compareVersions("0.74.0", "0.74.0-beta.1")).toBe(1);
+    // leading v is tolerated
+    expect(mod.compareVersions("v1.7.0", "1.7.0")).toBe(0);
+  });
+
+  it("fails open when the host version cannot be determined", async () => {
+    const mod: any = await import(new URL("../index.ts", import.meta.url).href);
+    expect(mod.isHostPiSupported(null)).toBe(true);
+  });
+
+  it("accepts the current devDependency host and rejects older versions", async () => {
+    const mod: any = await import(new URL("../index.ts", import.meta.url).href);
+    expect(mod.isHostPiSupported("0.85.1")).toBe(true);
+    expect(mod.isHostPiSupported("0.74.0")).toBe(true);
+    expect(mod.isHostPiSupported("0.73.1")).toBe(false);
+    expect(mod.isHostPiSupported("0.69.0")).toBe(false);
+  });
+
+  it("does not register /project on an unsupported host", async () => {
+    const mod: any = await import(new URL("../index.ts", import.meta.url).href);
+    mod.setHostVersionOverride("0.69.0");
+    try {
+      const { pi } = createFakePi();
+      mod.default(pi);
+      expect(pi.registerCommand).not.toHaveBeenCalled();
+    } finally {
+      mod.setHostVersionOverride(null);
+    }
+  });
+
+  it("registers /project normally on a supported host", async () => {
+    const mod: any = await import(new URL("../index.ts", import.meta.url).href);
+    mod.setHostVersionOverride("0.85.1");
+    try {
+      const { pi } = createFakePi();
+      mod.default(pi);
+      expect(pi.registerCommand).toHaveBeenCalledWith("project", expect.anything());
+    } finally {
+      mod.setHostVersionOverride(null);
+    }
+  });
+});

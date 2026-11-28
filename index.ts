@@ -23,7 +23,8 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { execSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const HOME = homedir();
 const ENTRY_TYPE = "project-switcher-state";
@@ -829,7 +830,137 @@ function notifyPlainProjectList(ctx: any, projects: string[]): void {
   );
 }
 
+// ── Host (pi) version compatibility guard ───────────────────────────────────
+
+/**
+ * Minimum pi-coding-agent version this extension supports. The switcher
+ * needs the @earendil-works package scope (pi 0.74.0 renamed from
+ * @mariozechner), ctx.switchSession() with the withSession replacement
+ * callback (pi 0.69.0), and SessionManager.open(path).appendCustomEntry()
+ * (pi 0.31.0) — 0.74.0 covers all of them. Also declared in
+ * peerDependencies; the runtime guard below rejects older hosts loudly
+ * instead of crashing mid-switch.
+ */
+/**
+ * This extension's own version, for diagnostics. Reads package.json next to
+ * index.ts; "unknown" when unreadable.
+ */
+export function piVersion(): string {
+  try {
+    // __dirname works under jiti/pi; import.meta.url covers strict ESM.
+    const base: string =
+      typeof __dirname === "string"
+        ? __dirname
+        : dirname(fileURLToPath(import.meta.url));
+    const pkg = JSON.parse(readFileSync(join(base, "package.json"), "utf8"));
+    return typeof pkg?.version === "string" ? pkg.version : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+export const MIN_PI_VERSION = "0.74.0";
+
+/**
+ * Test seam for the host version guard: when set, resolveHostPiVersion()
+ * returns this value instead of probing the running pi.
+ */
+export let hostVersionOverride: string | null = null;
+
+export function setHostVersionOverride(version: string | null): void {
+  hostVersionOverride = version;
+}
+
+/**
+ * Compare two dotted numeric versions ("0.85.1" style, prerelease tags
+ * ignored): -1 when a < b, 0 when equal, 1 when a > b.
+ */
+export function compareVersions(a: string, b: string): number {
+  const numericPrefix = (v: string) => {
+    const body = v.startsWith("v") ? v.slice(1) : v;
+    const parts: number[] = [];
+    for (const part of body.split(/[.-]/)) {
+      if (!/^\d+$/.test(part)) break; // stop at the first prerelease segment
+      parts.push(Number.parseInt(part, 10));
+    }
+    return parts;
+  };
+  const left = numericPrefix(a);
+  const right = numericPrefix(b);
+  const len = Math.max(left.length, right.length);
+  for (let i = 0; i < len; i += 1) {
+    const l = left[i] ?? 0;
+    const r = right[i] ?? 0;
+    if (l !== r) return l < r ? -1 : 1;
+  }
+  // Numerically equal: a prerelease sorts below the plain release (semver).
+  const preA = a.includes("-");
+  const preB = b.includes("-");
+  if (preA !== preB) return preA ? -1 : 1;
+  return 0;
+}
+
+/**
+ * Resolve the running pi-coding-agent version. Uses import.meta.resolve on
+ * the package entry (respects the exports map), then reads package.json at
+ * the package root. Returns null when the version cannot be determined —
+ * callers must FAIL OPEN (load normally) in that case: a broken probe must
+ * never disable the switcher on a compatible host.
+ */
+export function resolveHostPiVersion(): string | null {
+  if (hostVersionOverride !== null) return hostVersionOverride;
+  try {
+    // @ts-ignore — import.meta.resolve is Node >= 20.6 and not in all TS libs
+    const resolved: string = import.meta.resolve("@earendil-works/pi-coding-agent");
+    const file = resolved.startsWith("file:")
+      ? fileURLToPath(resolved)
+      : resolved;
+    let dir = dirname(file);
+    for (;;) {
+      if (existsSync(join(dir, "package.json"))) {
+        const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+        if (pkg?.name === "@earendil-works/pi-coding-agent" && typeof pkg.version === "string") {
+          return pkg.version;
+        }
+      }
+      const parent = dirname(dir);
+      if (parent === dir) return null;
+      dir = parent;
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when the running pi satisfies MIN_PI_VERSION. Unknown versions pass
+ * (fail-open); the peerDependencies range carries the contract for
+ * package-manager-level rejection.
+ */
+export function isHostPiSupported(hostVersion: string | null): boolean {
+  if (hostVersion === null) return true;
+  return compareVersions(hostVersion, MIN_PI_VERSION) >= 0;
+}
+
 export default function (pi: ExtensionAPI) {
+  // ── Host version guard ─────────────────────────────────────────────────
+  const hostVersion = resolveHostPiVersion();
+  if (!isHostPiSupported(hostVersion)) {
+    const message =
+      `pi-project-switcher ${piVersion()}` +
+      ` requires pi-coding-agent >= ${MIN_PI_VERSION}` +
+      ` (found ${hostVersion ?? "unknown"}).` +
+      ` The extension is disabled: /project is not registered.` +
+      ` Update pi, or pin pi-project-switcher to an older release.`;
+    try {
+      (pi as any).notify?.(message, "error");
+    } catch {
+      // Non-fatal: the console error below still reaches the user.
+    }
+    console.error(`pi-project-switcher: ${message}`);
+    return;
+  }
+
   // ── Restore state on session start ──────────────────────────────────────
   pi.on("session_start", async (_event, ctx) => {
     // Session switches reset any pending Telegram status flag
