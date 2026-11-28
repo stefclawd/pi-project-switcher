@@ -1400,6 +1400,46 @@ describe("telegram transport re-arm after session switch", () => {
     writeState(true);
   }
 
+  // ── Current-format fixtures (pi-telegram >= 0.52.0) ─────────────────────
+  // The transport lock lives inside tmp/pi-telegram/state.json under
+  // profiles.<profile>.transport; runtime.pollingActive lives under
+  // profiles.<profile>.runtime. No heartbeatMs: presence = freshness.
+
+  function runtimeStatePath(): string {
+    return join(fakeHome, ".pi", "agent", "tmp", "pi-telegram", "state.json");
+  }
+
+  function writeRuntimeState(
+    transport: Record<string, any> | null,
+    pollingActive: boolean | null,
+  ): void {
+    mkdirSync(join(fakeHome, ".pi", "agent", "tmp", "pi-telegram"), { recursive: true });
+    const profile: Record<string, any> = {};
+    if (transport !== null) profile.transport = transport;
+    if (pollingActive !== null) {
+      profile.runtime = {
+        pollingActive,
+        lockState: pollingActive ? "active here" : "stopped",
+      };
+    }
+    writeFileSync(
+      runtimeStatePath(),
+      JSON.stringify({ version: 2, profiles: { default: profile } }),
+      "utf8"
+    );
+  }
+
+  function currentTransportEntry(overrides: Record<string, any> = {}) {
+    return {
+      pid: process.pid,
+      cwd: process.cwd(),
+      instanceId: `${process.pid}:now`,
+      leaderEpoch: "epoch-x",
+      runtimeGeneration: Date.now(),
+      ...overrides,
+    };
+  }
+
   function freshEntry(overrides: Record<string, any> = {}) {
     return {
       pid: process.pid,
@@ -1729,6 +1769,137 @@ describe("telegram transport re-arm after session switch", () => {
       vi.useRealTimers();
     }
   });
+
+  // ── Current lock format (pi-telegram >= 0.52.0) ─────────────────────────
+
+  it("releases before the switch using the current-format transport lock", async () => {
+    makeProjects(["alpha", "beta"]);
+    writeRuntimeState(currentTransportEntry(), true);
+    const { pi, recorded, handlers } = createFakePi();
+    const { default: factory } = await loadExtension();
+    factory(pi);
+
+    vi.useFakeTimers();
+    try {
+      const { ctx, newCtx } = await runRestoreSwitch(handlers, recorded);
+
+      // The probe matched the current-format transport entry -> the OLD
+      // runtime executed /telegram-disconnect BEFORE switchSession.
+      expect(piSentTexts(pi)).toContain("/telegram-disconnect");
+      expect(ctx.switchSession).toHaveBeenCalled();
+
+      // reconnect queued after the safety delay
+      expect(ctxSentTexts(newCtx).filter((t) => t === "/telegram-connect")).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(ctxSentTexts(newCtx)).toContain("/telegram-connect");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("queues the confirmation until the current-format re-arm is verified", async () => {
+    makeProjects(["alpha", "beta"]);
+    writeRuntimeState(currentTransportEntry(), true);
+    const { pi, recorded, handlers } = createFakePi();
+    const { default: factory } = await loadExtension();
+    factory(pi);
+
+    vi.useFakeTimers();
+    try {
+      const { newCtx } = await runRestoreSwitch(handlers, recorded);
+
+      const confirmations = () =>
+        ctxSentTexts(newCtx).filter((t) => t.startsWith("[project-switcher]"));
+      expect(confirmations()).toHaveLength(0);
+
+      // disconnect removed the transport section; connect fired after 3s
+      writeRuntimeState(null, false);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(ctxSentTexts(newCtx)).toContain("/telegram-connect");
+      await vi.advanceTimersByTimeAsync(500);
+      expect(confirmations()).toHaveLength(0);
+
+      // re-arm verified in the CURRENT format -> confirmation goes out
+      writeRuntimeState(currentTransportEntry({ cwd: "/new/project/dir" }), true);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(confirmations()).toHaveLength(1);
+      expect(confirmations()[0]).toContain("Switched to **beta**");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not release when the current-format transport pid is foreign", async () => {
+    makeProjects(["alpha", "beta"]);
+    writeRuntimeState(currentTransportEntry({ pid: process.pid + 1 }), true);
+    const { pi, recorded, handlers } = createFakePi();
+    const { default: factory } = await loadExtension();
+    factory(pi);
+
+    vi.useFakeTimers();
+    try {
+      const { newCtx } = await runRestoreSwitch(handlers, recorded);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(piSentTexts(pi)).not.toContain("/telegram-disconnect");
+      expect(ctxSentTexts(newCtx)).not.toContain("/telegram-connect");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not release when the current-format transport cwd is foreign", async () => {
+    makeProjects(["alpha", "beta"]);
+    writeRuntimeState(currentTransportEntry({ cwd: "/somewhere/else" }), true);
+    const { pi, recorded, handlers } = createFakePi();
+    const { default: factory } = await loadExtension();
+    factory(pi);
+
+    vi.useFakeTimers();
+    try {
+      const { newCtx } = await runRestoreSwitch(handlers, recorded);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(piSentTexts(pi)).not.toContain("/telegram-disconnect");
+      expect(ctxSentTexts(newCtx)).not.toContain("/telegram-connect");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("sends the Bot-API warning when the current-format re-arm never confirms", async () => {
+    makeProjects(["alpha", "beta"]);
+    writeRuntimeState(currentTransportEntry(), true);
+    const { pi, recorded, handlers } = createFakePi();
+    const { default: factory } = await loadExtension();
+    factory(pi);
+
+    const mod: any = await import(new URL("../index.ts", import.meta.url).href);
+    const warnings: string[] = [];
+    mod.setBotApiWarningSender(async (text: string) => {
+      warnings.push(text);
+    });
+
+    vi.useFakeTimers();
+    try {
+      const { newCtx } = await runRestoreSwitch(handlers, recorded);
+      // transport stays down after the connect (never re-arms)
+      writeRuntimeState(null, false);
+      await vi.advanceTimersByTimeAsync(3_000 + 10_000);
+
+      expect(
+        ctxSentTexts(newCtx).filter((t) => t.startsWith("[project-switcher]"))
+      ).toHaveLength(0);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain("beta");
+      expect(newCtx.ui.notify).toHaveBeenCalledWith(
+        expect.stringContaining("timed out"),
+        "warning"
+      );
+    } finally {
+      mod.setBotApiWarningSender(null);
+      vi.useRealTimers();
+    }
+  });
+
 
   it("native switch never consults the lock, never releases or re-arms", async () => {
     makeProjects(["alpha", "beta"]);

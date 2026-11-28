@@ -29,6 +29,12 @@ const HOME = homedir();
 const ENTRY_TYPE = "project-switcher-state";
 const SESSIONS_DIR = join(HOME, ".pi", "agent", "sessions");
 const SESSION_MAP_PATH = join(HOME, ".pi", "agent", "project-switcher-sessions.json");
+// Current pi-telegram (>= 0.52.0) consolidated runtime state: the transport
+// ownership lock lives INSIDE this file under profiles.<profile>.transport.
+const TELEGRAM_RUNTIME_DIR = join(HOME, ".pi", "agent", "tmp", "pi-telegram");
+const TELEGRAM_RUNTIME_STATE_PATH = join(TELEGRAM_RUNTIME_DIR, "state.json");
+// Legacy paths: pi-telegram < 0.52.0 wrote owners.json + state.json here.
+// Still consulted as a fallback so the switcher works against either.
 const TELEGRAM_TMP_DIR = join(HOME, ".pi", "agent", "tmp", "telegram");
 const TELEGRAM_STATE_PATH = join(TELEGRAM_TMP_DIR, "state.json");
 const TELEGRAM_OWNERS_PATH = join(TELEGRAM_TMP_DIR, "owners.json");
@@ -352,6 +358,75 @@ function telegramOwnersPath(): string {
 }
 
 /**
+ * Path of the CURRENT pi-telegram (>= 0.52.0) consolidated runtime state,
+ * which carries the transport ownership lock under profiles.<profile>.
+ */
+function telegramRuntimeStatePath(): string {
+  return telegramPaths.runtimeState ?? TELEGRAM_RUNTIME_STATE_PATH;
+}
+
+/**
+ * Read the current-format transport lock entries from the consolidated
+ * pi-telegram state. The transport section exists only while a transport
+ * is connected IN THIS PROCESS; disconnect removes it, so its presence is
+ * itself freshness. Entries carry no heartbeatMs (liveness is proven over
+ * the bus) — the pid match is the ownership evidence. Returns undefined
+ * when the file is missing/unreadable or not current-format, so callers
+ * can fall back to the legacy owners.json probe.
+ */
+function readCurrentTransportLocks(): Record<string, any>[] | undefined {
+  try {
+    const raw = JSON.parse(readFileSync(telegramRuntimeStatePath(), "utf8"));
+    const profiles = raw?.profiles;
+    if (!profiles || typeof profiles !== "object") return undefined;
+    const entries: Record<string, any>[] = [];
+    for (const profile of Object.values(profiles) as any[]) {
+      const transport = profile?.transport;
+      if (transport && typeof transport === "object") entries.push(transport);
+    }
+    return entries;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Read the CURRENT-format per-profile runtime snapshots (polling flag).
+ * Returns undefined when missing/unreadable or not current-format.
+ */
+function readCurrentRuntimeStates(): any[] | undefined {
+  try {
+    const raw = JSON.parse(readFileSync(telegramRuntimeStatePath(), "utf8"));
+    const profiles = raw?.profiles;
+    if (!profiles || typeof profiles !== "object") return undefined;
+    return Object.values(profiles).map((p: any) => p?.runtime);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A transport lock entry matches THIS process when its pid is ours. When
+ * the entry carries a heartbeatMs (legacy-compatible entries only), it
+ * must be fresh. `expectedCwd`, when given, must match a carried cwd
+ * (absent cwd always matches — older releases may not publish it).
+ */
+function transportEntryMatches(entry: any, expectedCwd?: string): boolean {
+  if (!entry || typeof entry !== "object") return false;
+  if (entry.pid !== process.pid) return false;
+  if (
+    typeof entry.heartbeatMs === "number" &&
+    Date.now() - entry.heartbeatMs > TELEGRAM_OWNERSHIP_FRESH_MS
+  ) {
+    return false;
+  }
+  if (expectedCwd !== undefined && entry.cwd !== undefined && entry.cwd !== expectedCwd) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * pi-telegram's runtime state snapshot — written on a scheduler and on
  * status changes; read-only for the switcher.
  */
@@ -395,7 +470,7 @@ const TELEGRAM_REARM_BOUND_MS = 10_000;
  * Test seam: paths for the re-arm verification reads. Tests point these
  * at fixture files; production code always uses the real paths.
  */
-export const telegramPaths: { state?: string; owners?: string } = {};
+export const telegramPaths: { state?: string; owners?: string; runtimeState?: string } = {};
 
 /**
  * Test seam: Bot-API warning sender override. When set, the fallback uses
@@ -444,6 +519,15 @@ async function releaseTelegramTransportBeforeSwitch(pi: any, source: string): Pr
  * a session that never used Telegram.
  */
 function probeTelegramTransportOwnership(oldCwd: string): boolean {
+  // Current format first (pi-telegram >= 0.52.0): the transport section in
+  // tmp/pi-telegram/state.json exists only while THIS process owns a live
+  // transport, and its cwd must match the session we are leaving.
+  const currentEntries = readCurrentTransportLocks();
+  if (currentEntries) {
+    if (currentEntries.length === 0) return false; // current format, no live transport
+    return currentEntries.some((entry) => transportEntryMatches(entry, oldCwd));
+  }
+  // Legacy fallback (pi-telegram < 0.52.0): owners.json with heartbeats.
   try {
     const raw = JSON.parse(readFileSync(telegramOwnersPath(), "utf8"));
     if (!raw || typeof raw !== "object") return false;
@@ -477,9 +561,20 @@ function probeTelegramTransportOwnership(oldCwd: string): boolean {
  * signal and the snapshot must not contradict it with polling stopped).
  */
 function probeTelegramRearmConfirmed(): boolean {
-  // (a) fresh same-pid lock entry (cwd irrelevant: the new runtime has the
-  // new session's cwd by design — the re-arm is exactly the ownership
-  // handoff across that cwd change).
+  // Current format first (pi-telegram >= 0.52.0): a transport lock entry
+  // for THIS process (cwd irrelevant: the new runtime has the new
+  // session's cwd by design — the re-arm is exactly the ownership handoff
+  // across that cwd change) plus polling not stopped in any profile.
+  const currentEntries = readCurrentTransportLocks();
+  if (currentEntries) {
+    if (!currentEntries.some((entry) => transportEntryMatches(entry))) return false;
+    const runtimes = readCurrentRuntimeStates();
+    if (runtimes && !runtimes.some((r) => r?.pollingActive === true)) {
+      return false;
+    }
+    return true;
+  }
+  // Legacy fallback: fresh same-pid owners.json heartbeat + state snapshot.
   let ownsFreshLock = false;
   try {
     const raw = JSON.parse(readFileSync(telegramOwnersPath(), "utf8"));
