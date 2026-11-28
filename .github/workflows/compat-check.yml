@@ -1,0 +1,81 @@
+name: Monthly compatibility check
+
+# Once a month: install the LATEST published pi-coding-agent,
+# run typecheck + unit tests against it, and open a GitHub issue
+# on failure so we can fix breakage before pi auto-updates break us.
+
+on:
+  schedule:
+    # 1st of every month, 03:30 UTC (04:30 Berlin)
+    - cron: "30 3 1 * *"
+  workflow_dispatch: {}
+
+permissions:
+  issues: write
+  contents: read
+
+jobs:
+  latest-pi-compat:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+
+      - name: Install deps with latest published pi-coding-agent
+        run: npm install @earendil-works/pi-coding-agent@latest
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Unit tests
+        run: npx vitest run
+
+      - name: Report pi version under test
+        run: npm ls @earendil-works/pi-coding-agent
+
+      - name: Open issue on failure
+        if: failure()
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
+            const bodyLines = [
+              `The monthly compatibility check failed against the latest published \`@earendil-works/pi-coding-agent\`.`,
+              ``,
+              `- Run: ${runUrl}`,
+              `- Current peer requirement in package.json: \`>=0.74.0\``,
+              ``,
+              `## Likely causes`,
+              `1. pi removed/renamed an ExtensionAPI surface the switcher uses (ctx.switchSession, SessionManager.appendCustomEntry, ...)`,
+              `2. Our host-version guard or resolveHostPiVersion() broke`,
+              `3. Type-level incompatibility (types moved to another scope/module)`,
+              ``,
+              `## How to reproduce locally`,
+              `\`\`\`bash`,
+              `npm install @earendil-works/pi-coding-agent@latest`,
+              `npx tsc --noEmit`,
+              `npx vitest run`,
+              `\`\`\``,
+              ``,
+              `Please triage: bump the peer minimum, adapt the code, cut a release, and close this issue.`
+            ];
+            try {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: `Monthly pi compat check failed (latest @earendil-works/pi-coding-agent)`,
+                body: bodyLines.join('\n'),
+                labels: ['compat', 'bug'],
+              });
+            } catch (labelErr) {
+              // labels may not exist yet on a repo; retry without labels
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: `Monthly pi compat check failed (latest @earendil-works/pi-coding-agent)`,
+                body: bodyLines.join('\n'),
+              });
+            }

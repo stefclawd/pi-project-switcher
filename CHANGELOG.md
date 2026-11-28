@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Dev dependency on pi updated to latest**: `@earendil-works/pi-coding-agent` devDependency bumped from `^0.85.1` to `^1.7.0` so typecheck + tests develop against the current pi (the caret on 0.x never left the 0.85 line). Verified against 1.7.0: typecheck clean, 79/79 tests pass.
+- **Monthly compatibility workflow**: new `.github/workflows/compat-check.yml` runs on the 1st of every month (plus manual dispatch) — installs the latest published `@earendil-works/pi-coding-agent`, runs typecheck + unit tests, and opens a GitHub issue (labels `compat`, `bug`) with a link to the failed run and local repro steps if anything breaks.
+
 ## 0.9.2 - 2026-11-28
 
 - **pi host version requirement**: pi-project-switcher now declares `peerDependencies: { "@earendil-works/pi-coding-agent": ">=0.74.0" }` and enforces it at runtime. On an older pi the extension refuses to register `/project` and reports the version conflict (extension version, required minimum, found host version) instead of crashing mid-switch on missing `withSession` semantics. When the host version cannot be determined the extension loads normally (fail-open). The minimum covers the `@earendil-works` package scope (pi 0.74.0), the `ctx.switchSession()` `withSession` replacement callback (pi 0.69.0), and `SessionManager.open(path).appendCustomEntry()` (pi 0.31.0).
