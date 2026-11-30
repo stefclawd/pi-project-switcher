@@ -400,7 +400,26 @@ function readCurrentRuntimeStates(): any[] | undefined {
     const raw = JSON.parse(readFileSync(telegramRuntimeStatePath(), "utf8"));
     const profiles = raw?.profiles;
     if (!profiles || typeof profiles !== "object") return undefined;
-    return Object.values(profiles).map((p: any) => p?.runtime);
+    return Object.values(profiles).map((p: any) => {
+      const value = p?.runtime;
+      // pi-telegram >= 0.52.0 stores a projection wrapper here:
+      // { version: 1, source: "snapshot", writtenAtMs, runtime: {...}, ... }
+      // (see isRuntimeProjection in pi-telegram's status.ts). The live
+      // runtime fields — pollingActive etc. — live inside the nested
+      // `runtime` object. Unwrap it; a flat value (older/writer-agnostic
+      // shape) is returned as-is so legacy-compatible readers keep working.
+      if (
+        value &&
+        typeof value === "object" &&
+        value.version === 1 &&
+        value.source === "snapshot" &&
+        value.runtime &&
+        typeof value.runtime === "object"
+      ) {
+        return value.runtime;
+      }
+      return value;
+    });
   } catch {
     return undefined;
   }

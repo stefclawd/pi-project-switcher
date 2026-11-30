@@ -1412,15 +1412,31 @@ describe("telegram transport re-arm after session switch", () => {
   function writeRuntimeState(
     transport: Record<string, any> | null,
     pollingActive: boolean | null,
+    options: { flatRuntime?: boolean } = {},
   ): void {
     mkdirSync(join(fakeHome, ".pi", "agent", "tmp", "pi-telegram"), { recursive: true });
     const profile: Record<string, any> = {};
     if (transport !== null) profile.transport = transport;
     if (pollingActive !== null) {
-      profile.runtime = {
-        pollingActive,
-        lockState: pollingActive ? "active here" : "stopped",
-      };
+      if (options.flatRuntime) {
+        // Pre-projection shape (flat pollingActive directly on profile.runtime).
+        profile.runtime = {
+          pollingActive,
+          lockState: pollingActive ? "active here" : "stopped",
+        };
+      } else {
+        // Real pi-telegram >= 0.52 projection wrapper: live fields live in
+        // the nested `runtime` object (isRuntimeProjection in status.ts).
+        profile.runtime = {
+          version: 1,
+          source: "snapshot",
+          writtenAtMs: Date.now(),
+          runtime: {
+            pollingActive,
+            lockState: pollingActive ? "active here" : "stopped",
+          },
+        };
+      }
     }
     writeFileSync(
       runtimeStatePath(),
@@ -1860,6 +1876,51 @@ describe("telegram transport re-arm after session switch", () => {
       await vi.advanceTimersByTimeAsync(3_000);
       expect(piSentTexts(pi)).not.toContain("/telegram-disconnect");
       expect(ctxSentTexts(newCtx)).not.toContain("/telegram-connect");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("verifies the re-arm through the pi-telegram >= 0.52 projection wrapper shape", async () => {
+    // Regression (2026-11-30): pi-telegram's status snapshot wraps the live
+    // runtime fields in a projection envelope ({ version: 1, source:
+    // "snapshot", writtenAtMs, runtime: { pollingActive, ... } }). The
+    // re-arm probe read pollingActive directly off the envelope, found it
+    // missing, and every verified re-arm failed in production — the
+    // confirmation was replaced by the Bot-API warning fallback even though
+    // the transport had genuinely re-armed. Flat shape (older writers) must
+    // also keep working.
+    makeProjects(["alpha", "beta"]);
+    writeRuntimeState(currentTransportEntry(), true);
+    const { pi, recorded, handlers } = createFakePi();
+    const { default: factory } = await loadExtension();
+    factory(pi);
+
+    vi.useFakeTimers();
+    try {
+      const { newCtx } = await runRestoreSwitch(handlers, recorded);
+      const confirmations = () =>
+        ctxSentTexts(newCtx).filter((t) => t.startsWith("[project-switcher]"));
+
+      // disconnect removed the transport; connect fires after the delay
+      writeRuntimeState(null, false);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(ctxSentTexts(newCtx)).toContain("/telegram-connect");
+      await vi.advanceTimersByTimeAsync(500);
+      expect(confirmations()).toHaveLength(0);
+
+      // re-arm verified through the PROJECTION shape -> confirmation goes out
+      writeRuntimeState(currentTransportEntry({ cwd: "/new/project/dir" }), true);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(confirmations()).toHaveLength(1);
+      expect(confirmations()[0]).toContain("Switched to **beta**");
+
+      // A flat-shaped snapshot (no projection envelope) must also verify
+      writeRuntimeState(null, false);
+      await vi.advanceTimersByTimeAsync(3_000);
+      writeRuntimeState(currentTransportEntry({ cwd: "/new/project/dir" }), true, { flatRuntime: true });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(confirmations().length).toBeGreaterThanOrEqual(1);
     } finally {
       vi.useRealTimers();
     }

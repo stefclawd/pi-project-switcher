@@ -1,6 +1,6 @@
 {
   "name": "pi-project-switcher",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "description": "pi coding agent extension: switch between projects under a configurable base directory via /project",
   "main": "index.ts",
   "type": "module",
