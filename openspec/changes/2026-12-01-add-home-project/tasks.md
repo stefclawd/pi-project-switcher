@@ -30,42 +30,42 @@
 
 ## 3. Status output
 
-- [ ] 2.1 Mark home project `🏠` on all surfaces; Telegram: list home
+- [ ] 3.1 Mark home project `🏠` on all surfaces; Telegram: list home
       first (after active marker when distinct); combined markers with
       chat binding (`💬`, from the chats change).
-- [ ] 2.2 Tests: home listed/marked on TUI, RPC, Telegram; active +
+- [ ] 3.2 Tests: home listed/marked on TUI, RPC, Telegram; active +
       home combined marker.
 
 ## 4. Context injection
 
-- [ ] 3.1 When active project is home, append the "Home Repo" section to
+- [ ] 4.1 When active project is home, append the "Home Repo" section to
       the injected system prompt.
-- [ ] 3.2 Tests: section present when active = home; absent otherwise.
+- [ ] 4.2 Tests: section present when active = home; absent otherwise.
 
 ## 5. Pointer surfacing (informational)
 
-- [ ] 4.1 Implement `parseHomePointers(markdown)` (heading + list item
+- [ ] 5.1 Implement `parseHomePointers(markdown)` (heading + list item
       parsing, cap 12, pure function).
-- [ ] 4.2 On Telegram status: append compact "Pointers (informational)"
+- [ ] 5.2 On Telegram status: append compact "Pointers (informational)"
       block when the home project's AGENTS.md has an Other Repos
       section.
-- [ ] 4.3 Tests: pointers parsed, capped, never creating projects;
+- [ ] 5.3 Tests: pointers parsed, capped, never creating projects;
       missing AGENTS.md → no block.
 
 ## 6. Centralized bindings input (.chats-parent.json5)
 
-- [ ] 5.1 Reader: when the home project contains `.chats-parent.json5`
+- [ ] 6.1 Reader: when the home project contains `.chats-parent.json5`
       (JSON5, schema v4 `kind: "parent"`), parse and expose its
       `projects[]` entries as parent-sourced bindings.
-- [ ] 5.2 Merge into the chats-discovery binding map as gap-filling
+- [ ] 6.2 Merge into the chats-discovery binding map as gap-filling
       input (own `.chats.json5` wins; malformed parent file → warning,
       ignored).
-- [ ] 5.3 Tests: parent-only binding applies to project without own
+- [ ] 6.3 Tests: parent-only binding applies to project without own
       file; own file wins; malformed parent ignored with warning; empty
       projects[] harmless.
 
 ## 7. OpenSpec housekeeping
 
-- [ ] 6.1 Ensure chats-discovery change and this change compose cleanly
+- [ ] 7.1 Ensure chats-discovery change and this change compose cleanly
       (markers, guard, writer unaffected by home designation; parent
       bindings merge as gap-filling input only).
