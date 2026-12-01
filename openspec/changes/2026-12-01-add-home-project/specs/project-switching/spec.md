@@ -34,17 +34,24 @@ A `/project-set-home` command SHALL establish, replace, or clear the
 home designation by writing the `homeProject` key to the extension
 settings file. Without arguments it SHALL offer a surface-adaptive
 selection over the known projects (selection dialog on native TUI,
-prompt buttons queuing `/project-set-home <name>` on Telegram). With a
-name that exists under the base directory, the designation SHALL be
-written and confirmed. With a name that does not exist, creation SHALL
-be offered per the existing unknown-project safety rules (dialog on
-dialog-capable surfaces, `!` opt-in otherwise); on confirmed creation an
-optional seed SHALL be offered: a starter `AGENTS.md` with an
-"Other Repos" pointer section auto-generated from current discovery and
-a `SETUP_HOME_REPO.md` carrying the Home Repo setup prompt — the setup
-workflow itself SHALL never be started autonomously by the extension.
-An existing `AGENTS.md` SHALL never be overwritten by the seed
-(the setup prompt file is still written in that case).
+prompt buttons queuing `/project-set-home <name>` on Telegram),
+including a "Create new home project" option. With a name that exists
+under the base directory, the designation SHALL be written and
+confirmed. With a name that does not exist, creation SHALL be offered
+per the existing unknown-project safety rules (dialog on dialog-capable
+surfaces, `!` opt-in otherwise); on confirmed creation the project SHALL
+be seeded with exactly three scaffold files: a minimal `AGENTS.md`
+skeleton (no pointer inventory), a `SETUP.md` carrying the Home Repo
+setup prompt, and a `.chats-parent.json5` (schema v4 `kind: "parent"`)
+pre-populated with the chat bindings known to the extension — entries
+merged from child projects' own `.chats.json5` files, gap-filled from
+the membership-writer shape for managed projects without their own
+file. Existing scaffold files SHALL never be overwritten by the seed
+(existing file → skipped, the remaining files are still written).
+The setup workflow itself SHALL never be started autonomously by the
+extension; running it is the user's choice after switching into the new
+home project (the confirmation MAY offer a prompt button queuing "Read
+SETUP.md and follow its instructions.").
 `/project-set-home none` SHALL clear the designation. Re-designation to
 a different project SHALL atomically replace the previous one; a failed
 config write SHALL leave the previous designation intact.
@@ -63,7 +70,8 @@ config write SHALL leave the previous designation intact.
 - **WHEN** `/project-set-home` is invoked without arguments from the
   Telegram bridge
 - **THEN** a follow-up turn replies with one prompt button per known
-  project, each queuing exactly `/project-set-home <name>`
+  project, each queuing exactly `/project-set-home <name>`, plus one
+  "Create new home project" button
 - **AND** the current home project (when designated) is marked in the
   list
 
@@ -80,17 +88,19 @@ config write SHALL leave the previous designation intact.
 - **WHEN** `/project-set-home home` (or `home!`) names a project that
   does not exist and the user confirms creation
 - **THEN** the folder is created and designated as home
-- **AND** seeding is offered; when accepted, `SETUP_HOME_REPO.md` is
-  written and `AGENTS.md` is written only if absent
+- **AND** exactly three scaffold files are written: minimal
+  `AGENTS.md`, `SETUP.md` (the setup prompt), and `.chats-parent.json5`
+  pre-populated from the known chat setups (own child files merged,
+  managed projects gap-filled)
 - **AND** the setup prompt workflow is never run by the extension
   itself
 
-#### Scenario: Never overwrite an existing AGENTS.md
+#### Scenario: Never overwrite existing scaffold files
 
-- **WHEN** seeding is accepted for a project that already has an
-  `AGENTS.md`
-- **THEN** the existing `AGENTS.md` is left unchanged
-- **AND** `SETUP_HOME_REPO.md` is still written
+- **WHEN** seeding runs for a project that already has an `AGENTS.md`
+  or a `.chats-parent.json5`
+- **THEN** the existing files are left unchanged
+- **AND** the remaining scaffold files are still written
 
 #### Scenario: Clear the designation
 

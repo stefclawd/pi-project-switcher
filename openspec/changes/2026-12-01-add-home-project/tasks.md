@@ -13,17 +13,20 @@
 
 - [ ] 2.1 Register the command; argless surface-adaptive selection
       (TUI dialog / Telegram buttons queueing `/project-set-home
-      <name>`).
+      <name>`, plus a "Create new home project" option).
 - [ ] 2.2 Named designation: write `homeProject` atomically (failed
       write preserves previous); confirmation announces.
-- [ ] 2.3 Missing-name path: creation per unknown-project safety rules;
-      optional seed (SETUP_HOME_REPO.md + starter AGENTS.md with
-      auto-generated pointers; never overwrite existing AGENTS.md;
-      never auto-run the setup workflow).
+- [ ] 2.3 New-project path: creation per unknown-project safety rules;
+      seed three scaffold files — minimal AGENTS.md, SETUP.md (aihero
+      setup prompt), .chats-parent.json5 pre-populated from known chat
+      setups (child files merged + managed projects gap-filled, schema
+      v4); never overwrite existing scaffold files; never auto-run the
+      setup workflow (offer button instead).
 - [ ] 2.4 `/project-set-home none` clears; re-designation replaces
       atomically.
-- [ ] 2.5 Tests: selection surfaces, designation, replacement, clear,
-      failed-write rollback, seed rules (skip existing AGENTS.md).
+- [ ] 2.5 Tests: selection surfaces (incl. create option),
+      designation, replacement, clear, failed-write rollback, seed
+      rules (three files, skip existing, no auto-run).
 
 ## 3. Status output
 

@@ -99,18 +99,27 @@ pi-telegram-command-bridge like `/project`):
 - **No arguments — selection**: surface-adaptive choice over the known
   projects (TUI select dialog; Telegram prompt buttons queueing
   `/project-set-home <name>`). Mirrors `/project` surface adaptation.
+  The selection additionally offers **"Create new home project"** as a
+  third option (new-project path below) — A and B are choices in the
+  same flow, C is the mechanism carrying both.
 - **With a name, project exists**: designation is written to config and
   confirmed; the 🏠 marker appears everywhere immediately.
-- **With a name, project missing**: creation offered per the existing
-  unknown-project safety rules (`!` opt-in / dialog on TUI). On creation,
-  an optional **seed** is offered (never auto-applied):
-  - `AGENTS.md` with a "Other Repos" section auto-generated from current
-    discovery (one pointer per project: name + path; repos outside
-    baseDir are not invented),
-  - `SETUP_HOME_REPO.md` carrying the aihero.dev Home-Repo setup prompt,
-    for the agent to run on explicit request (e.g. a confirmation-button
-    prompt queuing "Read SETUP_HOME_REPO.md and follow its
-    instructions.").
+- **New-project path (selection option or `!` opt-in)**: creates the
+  folder (existing unknown-project safety rules) and seeds it minimally,
+  because a fresh project carries no history to inventory:
+  - `AGENTS.md` — minimal skeleton (no pointer inventory yet; the aihero
+    setup prompt fills it in when run),
+  - `SETUP.md` — the aihero.dev Home-Repo setup prompt, ready to run,
+  - `.chats-parent.json5` — pre-populated from the chat setups known to
+    the extension: entries merged from the child projects' own
+    `.chats.json5` files (per the chats-discovery change) and
+    gap-filled from the extension's bot configuration (managed projects
+    without their own file) per the membership-writer shape. Schema v4
+    `kind: "parent"`.
+  Running the SETUP workflow is the user's choice AFTER switching into
+  the new home project — the extension never starts it autonomously
+  (the confirmation can offer a button queuing "Read SETUP.md and follow
+  its instructions.").
 - **`/project-set-home none`**: clears the designation.
 - **Re-designation**: naming a different project replaces the previous
   one atomically (config rewrite).
@@ -126,9 +135,10 @@ pi-telegram-command-bridge like `/project`):
 - **AGENTS.md parsing drift**: pointer extraction is best-effort and
   bounded; failure degrades to no pointer block.
 - **Seed files in user repos**: seeding is opt-in (explicit confirm /
-  `!` flow), writes only the two scaffold files, never overwrites an
-  existing AGENTS.md (existing file → skip AGENTS.md, still write the
-  setup prompt), announced via local UI.
+  `!` flow), writes only the three scaffold files (minimal AGENTS.md,
+  SETUP.md, .chats-parent.json5), never overwrites an existing AGENTS.md
+  or an existing .chats-parent.json5 (existing file → skip it, still
+  write the others), announced via local UI.
 
 ## Test seam
 
