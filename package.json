@@ -1,6 +1,6 @@
 {
   "name": "pi-project-switcher",
-  "version": "0.9.3",
+  "version": "1.0.0",
   "description": "pi coding agent extension: switch between projects under a configurable base directory via /project",
   "main": "index.ts",
   "type": "module",
@@ -49,5 +49,8 @@
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=0.74.0"
+  },
+  "dependencies": {
+    "json5": "^2.2.3"
   }
 }

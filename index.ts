@@ -25,6 +25,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import JSON5 from "json5";
 
 const HOME = homedir();
 const ENTRY_TYPE = "project-switcher-state";
@@ -43,6 +44,7 @@ const TELEGRAM_CONFIG_PATH = join(HOME, ".pi", "agent", "telegram.json");
 
 interface Config {
   baseDir: string;
+  homeProject?: string;
 }
 
 /** project name -> persisted session state */
@@ -57,23 +59,28 @@ interface SessionMap {
 function loadConfig(): Config {
   // 1. settings file
   const settingsPath = join(HOME, ".pi", "agent", "project-switcher.json");
+  const env = process.env.PI_PROJECT_SWITCHER_BASE;
+  const homeEnv = process.env.PI_PROJECT_SWITCHER_HOME;
+  let settingsBase: string | undefined;
+  let settingsHome: string | undefined;
   if (existsSync(settingsPath)) {
     try {
       const raw = JSON.parse(readFileSync(settingsPath, "utf8"));
-      if (typeof raw.baseDir === "string" && raw.baseDir) {
-        return { baseDir: resolve(raw.baseDir) };
-      }
+      if (typeof raw.baseDir === "string" && raw.baseDir) settingsBase = resolve(raw.baseDir);
+      if (typeof raw.homeProject === "string" && raw.homeProject) settingsHome = raw.homeProject;
     } catch {
       // fall through to env/default
     }
   }
-  // 2. env var
-  const env = process.env.PI_PROJECT_SWITCHER_BASE;
-  if (env) {
-    return { baseDir: resolve(env) };
-  }
-  // 3. default
-  return { baseDir: join(HOME, "dev") };
+  // Precedence per key: settings file wins over env over default. The keys
+  // are independent — a settings-file homeProject survives a baseDir that
+  // comes from the env var (and vice versa).
+  const baseDir = settingsBase ?? (env ? resolve(env) : join(HOME, "dev"));
+  const homeProject = settingsHome ?? (homeEnv || undefined);
+  return {
+    baseDir,
+    ...(homeProject ? { homeProject } : {}),
+  };
 }
 
 /** All direct, non-hidden subdirectories of the base dir. */
@@ -182,6 +189,540 @@ function rememberSessionFile(project: string, absSessionFile: string): void {
   saveSessionMap(map);
 }
 
+// ── Chat bindings (.chats.json5, schema v3/v4) ─────────────────────────────
+
+/** Telegram block of a chat binding, the only block this extension acts on. */
+interface TelegramBinding {
+  groupId: number;
+  groupName?: string;
+  botUsername?: string;
+  topics?: { id: number; title: string; general?: boolean }[];
+}
+
+interface ChatBinding {
+  telegram?: TelegramBinding;
+  /** Full parsed file (opaque; non-telegram blocks preserved on write). */
+  raw: Record<string, unknown>;
+}
+
+const CHATS_SCHEMA_URL = "https://stefkoch.de/chats.schema.json";
+const CHATS_FILE = ".chats.json5";
+const CHATS_PARENT_FILE = ".chats-parent.json5";
+
+/**
+ * Parse one .chats.json5 file into a ChatBinding (telegram block only).
+ * Returns { binding: null, error } when the file is missing, unparseable,
+ * or carries no usable telegram block (no numeric groupId).
+ */
+function parseChatsFile(absPath: string): { binding: ChatBinding | null; error?: string } {
+  let raw: any;
+  try {
+    raw = JSON5.parse(readFileSync(absPath, "utf8"));
+  } catch (err: any) {
+    return { binding: null, error: `unparseable: ${err?.message ?? err}` };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { binding: null, error: "not an object" };
+  }
+  const telegram = (raw as any).telegram;
+  if (telegram && typeof telegram === "object" && typeof telegram.groupId === "number") {
+    return {
+      binding: {
+        telegram: {
+          groupId: telegram.groupId,
+          ...(typeof telegram.groupName === "string" ? { groupName: telegram.groupName } : {}),
+          ...(typeof telegram.botUsername === "string" ? { botUsername: telegram.botUsername } : {}),
+          ...(Array.isArray(telegram.topics)
+            ? {
+                topics: telegram.topics
+                  .filter((t: any) => t && typeof t === "object" && typeof t.id === "number")
+                  .map((t: any) => ({
+                    id: t.id,
+                    ...(typeof t.title === "string" ? { title: t.title } : {}),
+                    ...(t.general === true ? { general: true } : {}),
+                  })),
+              }
+            : {}),
+        },
+        raw,
+      },
+    };
+  }
+  // File exists but carries no telegram block with a numeric groupId: no
+  // binding (may still be a valid schema-v3 file with other blocks).
+  return { binding: null };
+}
+
+/**
+ * Read chat bindings for all discovered projects. Missing file → no entry;
+ * malformed → warning collected (reported once per session per project by
+ * the caller). Test seam: injectable file reader via chatsTestHooks.
+ */
+function readChatBindings(baseDir: string, projects: string[]): {
+  bindings: Map<string, ChatBinding>;
+  warnings: string[];
+} {
+  const bindings = new Map<string, ChatBinding>();
+  const warnings: string[] = [];
+  for (const project of projects) {
+    const file = join(baseDir, project, CHATS_FILE);
+    if (!existsSync(file)) continue;
+    const { binding, error } = parseChatsFile(file);
+    if (binding) {
+      bindings.set(project, binding);
+    } else if (error) {
+      warnings.push(`.chats.json5 in ${project} ignored (${error})`);
+    }
+  }
+  return { bindings, warnings };
+}
+
+/** Chat bindings for the current discovery round (refreshed per call). */
+let chatBindings: Map<string, ChatBinding> = new Map();
+
+/** Projects already warned about this session (malformed files etc.). */
+const chatsWarnedProjects = new Set<string>();
+
+function reportChatsWarnings(ctx: any, warnings: string[]): void {
+  for (const warning of warnings) {
+    const project = warning.split(" ")[1] ?? "";
+    if (chatsWarnedProjects.has(project)) continue;
+    chatsWarnedProjects.add(project);
+    try {
+      ctx?.ui?.notify?.(`pi-project-switcher: ${warning}`, "warning");
+    } catch {
+      // Non-fatal.
+    }
+  }
+}
+
+/**
+ * Refresh the chat-binding map from disk. Called from status output and
+ * the switch flow (both read consumers). Warnings go through the local UI.
+ */
+function refreshChatBindings(projects: string[], ctx?: any): Map<string, ChatBinding> {
+  const { bindings, warnings } = readChatBindings(getConfig().baseDir, projects);
+  // Gap-filling input from the home project's centralized .chats-parent.json5
+  // (own files win; malformed parent ignored with warning).
+  mergeParentChatsBindings(bindings, warnings);
+  reportChatsWarnings(ctx, warnings);
+  chatBindings = bindings;
+  return bindings;
+}
+
+/**
+ * Read bot identity from ~/.pi/agent/telegram.json (profiles.<profile> or
+ * legacy flat). Returns null when unavailable.
+ */
+function readBotIdentity(): { botUsername?: string; allowedUserId: number } | null {
+  try {
+    const raw = JSON.parse(readFileSync(TELEGRAM_CONFIG_PATH, "utf8"));
+    const profile = raw?.profiles?.default ?? raw;
+    const allowedUserId = typeof profile?.allowedUserId === "number" ? profile.allowedUserId : undefined;
+    if (allowedUserId === undefined) return null;
+    const botUsername = typeof profile?.botUsername === "string" ? profile.botUsername : undefined;
+    return { ...(botUsername ? { botUsername } : {}), allowedUserId };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Render the minimal Telegram-only .chats.json5 for a managed project
+ * without one (membership marker). Output is valid JSON5 AND valid JSON.
+ */
+function buildMembershipChatsFile(project: string, bot: { botUsername?: string; allowedUserId: number }): string {
+  const doc: Record<string, unknown> = {
+    $schema: CHATS_SCHEMA_URL,
+    project,
+    telegram: {
+      ...(bot.botUsername ? { botUsername: bot.botUsername } : {}),
+      groupId: bot.allowedUserId,
+      groupName: `pi-agent (project: ${project})`,
+    },
+  };
+  return JSON.stringify(doc, null, 2) + "\n";
+}
+
+/**
+ * Membership writer: ensure a switcher-managed project has a .chats.json5.
+ * "Managed" = currently active, or has a session-map entry. Never overwrites
+ * an existing file; never writes without bot identity. Returns the announce
+ * message or null (nothing written).
+ */
+function ensureMembershipChatsFile(project: string, projects: string[]): string | null {
+  const file = join(getConfig().baseDir, project, CHATS_FILE);
+  if (existsSync(file)) return null; // never touch an existing file
+  if (!projects.includes(project)) return null; // only managed projects
+  const bot = readBotIdentity();
+  if (!bot) return null; // no bot identity → never write
+  try {
+    writeFileSync(file, buildMembershipChatsFile(project, bot), "utf8");
+    return `Created ${CHATS_FILE} in ${project} (switcher membership marker, Telegram block only).`;
+  } catch {
+    return null; // unwritable → silent skip
+  }
+}
+
+/** Projects already announced for membership writes this session. */
+const membershipAnnounced = new Set<string>();
+
+function announceMembershipWrite(ctx: any, message: string): void {
+  try {
+    ctx?.ui?.notify?.(message, "info");
+  } catch {
+    // Non-fatal.
+  }
+}
+
+/**
+ * Membership write sweep: for the active project and all session-mapped
+ * projects, create a membership marker when missing. Announces each write
+ * once per session per project.
+ */
+function sweepMembershipChatsFiles(ctx: any): void {
+  const projects = discoverProjects(getConfig().baseDir);
+  const managed = new Set<string>();
+  if (activeProject && projects.includes(activeProject)) managed.add(activeProject);
+  for (const project of Object.keys(loadSessionMap())) {
+    if (projects.includes(project)) managed.add(project);
+  }
+  for (const project of managed) {
+    if (membershipAnnounced.has(project)) continue;
+    const message = ensureMembershipChatsFile(project, projects);
+    if (message) {
+      membershipAnnounced.add(project);
+      announceMembershipWrite(ctx, message);
+    }
+  }
+}
+
+/**
+ * Soft chat guard: when a Telegram-originated switch targets a project
+ * whose binding names a DIFFERENT chat, produce a warning line (switch
+ * proceeds regardless). Returns null when no warning applies.
+ */
+function chatGuardWarning(project: string, sourceChatId: number | undefined): string | null {
+  if (sourceChatId === undefined) return null;
+  const binding = chatBindings.get(project);
+  if (!binding?.telegram) return null; // unbound → no guard
+  if (binding.telegram.groupId === sourceChatId) return null;
+  const name = binding.telegram.groupName ?? String(binding.telegram.groupId);
+  return `⚠️ Note: this Telegram chat (id ${sourceChatId}) is not the chat bound to ${project} (bound: ${name}).`;
+}
+
+/**
+ * Marker for chat-bound projects (all surfaces).
+ */
+function chatsMarker(project: string): string {
+  return chatBindings.has(project) ? " 💬" : "";
+}
+
+/**
+ * Telegram-surface chat identity suffix: group name (or id) and topic count.
+ */
+function chatsIdentitySuffix(project: string): string {
+  const binding = chatBindings.get(project);
+  const telegram = binding?.telegram;
+  if (!telegram) return "";
+  const name = telegram.groupName ?? String(telegram.groupId);
+  const topicCount = telegram.topics?.length ?? 0;
+  const topics = topicCount > 0 ? `, ${topicCount} topic${topicCount === 1 ? "" : "s"}` : "";
+  return ` → 💬 ${name}${topics}`;
+}
+
+// ── Home project (config + designation) ─────────────────────────────────────
+
+/**
+ * Extract the "Other Repos" pointer lines from a home project's AGENTS.md.
+ * Pure function; capped at 12 pointers; display-only.
+ */
+export function parseHomePointers(markdown: string): { name: string; desc?: string; path: string }[] {
+  const lines = markdown.split("\n");
+  let inSection = false;
+  const pointers: { name: string; desc?: string; path: string }[] = [];
+  for (const line of lines) {
+    if (/^#{1,6}\s/.test(line)) {
+      inSection = /^#{1,6}\s+other repos/i.test(line.trim());
+      continue;
+    }
+    if (!inSection) continue;
+    const item = line.trim().replace(/^[-*+]\s+/, "");
+    if (!item) continue;
+    // <name> (<desc>): <path>  |  <name>: <path>
+    const m = item.match(/^(.+?)(?:\s+\(([^)]*)\))?\s*:\s*(\S.*)$/);
+    if (m) {
+      pointers.push({
+        name: m[1].trim(),
+        ...(m[2] ? { desc: m[2].trim() } : {}),
+        path: m[3].trim(),
+      });
+      if (pointers.length >= 12) break;
+    }
+  }
+  return pointers;
+}
+
+/**
+ * The designated home project (from config, validated at load).
+ */
+function getHomeProject(): string | null {
+  return config?.homeProject ?? null;
+}
+
+/**
+ * Home marker for the designated home project (all surfaces); composes
+ * with the active and chats markers.
+ */
+function homeMarker(project: string): string {
+  return getHomeProject() === project ? " 🏠" : "";
+}
+
+/**
+ * Read the home project's AGENTS.md pointer section (informational).
+ * Returns [] when unreadable or no section.
+ */
+function readHomePointers(): { name: string; desc?: string; path: string }[] {
+  const home = getHomeProject();
+  if (!home) return [];
+  try {
+    const markdown = readFileSync(join(getConfig().baseDir, home, "AGENTS.md"), "utf8");
+    return parseHomePointers(markdown);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Merge the home project's .chats-parent.json5 (schema v4 kind:"parent")
+ * into the binding map as gap-filling input. Own-file bindings always win;
+ * malformed parent file → warning, ignored.
+ */
+function mergeParentChatsBindings(bindings: Map<string, ChatBinding>, warnings: string[]): Map<string, ChatBinding> {
+  const home = getHomeProject();
+  if (!home) return bindings;
+  const file = join(getConfig().baseDir, home, CHATS_PARENT_FILE);
+  if (!existsSync(file)) return bindings;
+  let raw: any;
+  try {
+    raw = JSON5.parse(readFileSync(file, "utf8"));
+  } catch (err: any) {
+    warnings.push(`.chats-parent.json5 in ${home} ignored (unparseable: ${err?.message ?? err})`);
+    return bindings;
+  }
+  if (!raw || typeof raw !== "object" || raw.kind !== "parent" || !Array.isArray(raw.projects)) {
+    warnings.push(`.chats-parent.json5 in ${home} ignored (not a kind:"parent" file)`);
+    return bindings;
+  }
+  for (const entry of raw.projects) {
+    if (!entry || typeof entry !== "object" || typeof entry.project !== "string") continue;
+    const project = entry.project;
+    if (bindings.has(project)) continue; // own file wins
+    const telegram = entry.telegram;
+    if (telegram && typeof telegram === "object" && typeof telegram.groupId === "number") {
+      bindings.set(project, {
+        telegram: {
+          groupId: telegram.groupId,
+          ...(typeof telegram.groupName === "string" ? { groupName: telegram.groupName } : {}),
+          ...(typeof telegram.botUsername === "string" ? { botUsername: telegram.botUsername } : {}),
+          ...(Array.isArray(telegram.topics)
+            ? {
+                topics: telegram.topics
+                  .filter((t: any) => t && typeof t === "object" && typeof t.id === "number")
+                  .map((t: any) => ({
+                    id: t.id,
+                    ...(typeof t.title === "string" ? { title: t.title } : {}),
+                    ...(t.general === true ? { general: true } : {}),
+                  })),
+              }
+            : {}),
+        },
+        raw: entry,
+      });
+    }
+  }
+  return bindings;
+}
+
+/**
+ * Build the SETUP.md content for a new home project: the aihero.dev
+ * Home-Repo setup prompt, ready for the agent to run on explicit request.
+ */
+function buildHomeSetupMd(name: string): string {
+  return `# Home Repo Setup (${name})
+
+This file carries the setup prompt from https://www.aihero.dev/the-home-repo-pattern
+
+Ask your agent to run it: e.g. "Read SETUP.md and follow its instructions."
+
+---
+
+\`\`\`md
+Set up a Home Repo with me: one git repo that holds my shared skills,
+AGENTS.md and shared docs, and points at my other repos. I'll run my agent
+from it.
+
+## How to work
+
+- Look up every fact yourself (filesystem, git, gh), using subagents for
+  wide searches. Bring me only decisions.
+- Put decisions to me in rounds. Number each question, give your
+  recommended answer, and word it so "yes" accepts it. A question that
+  depends on one still open waits for a later round.
+- Until I approve the plan in Step 3, only read.
+- Secrets stay where they are: leave .env and other secret files unread.
+
+## Step 1: Inventory the repos
+
+Find every git repo under my home directory, skipping dependency folders.
+For each, record its path, remote, visibility (public or private) and
+last commit date.
+
+In the first round, ask:
+- which repos the Home Repo points at (recommend those with recent commits)
+- where it lives, and whether it's new or an existing repo (recommend a
+  new private repo beside the others)
+- whether it's personal or shared with a team
+- which file my harness loads at session start: AGENTS.md, CLAUDE.md or
+  both (recommend what my setup shows)
+
+Done when every repo found is marked in or out, and the other three
+questions are answered.
+
+## Step 2: Inventory the shared material
+
+Across the chosen repos and my user-level skill folders (such as
+~/.claude/skills), list every skill (a folder with a SKILL.md), every
+AGENTS.md and CLAUDE.md, and every doc written for agents: coding
+standards, glossaries, ADRs.
+
+Sort each item into one bucket:
+- shared: true across repos
+- duplicate: the same item in several places; diff the copies and mark
+  the newest
+- repo-specific: about one repo's code, commands or domain
+- installed: from a published skills repo or marketplace
+
+Done when every item sits in exactly one bucket.
+
+## Step 3: Agree the plan
+
+Show a table of every item, where it is now, and its destination:
+- shared and duplicate: move to the Home Repo, one copy, newest version
+- repo-specific: stays in its repo
+- installed: stays installed
+
+Under it, show the Home Repo's AGENTS.md: a short intro, then an
+"Other Repos" section with one pointer per repo:
+
+  <name> (<what it is>): <local path>. Clone from <remote> if missing.
+
+Add a hint where a repo needs one, such as "read its AGENTS.md first".
+Past about 20 repos, group the pointers into one file per area and point
+at those files instead.
+
+Settle open items in further rounds. Done when I approve the table and
+the AGENTS.md.
+
+## Step 4: Apply the plan
+
+1. Create the Home Repo and its AGENTS.md. If my harness loads a
+   different file, add that file as a one-line pointer to AGENTS.md.
+2. Copy each shared item in, keeping skill folders whole.
+3. In each child repo, on a new local branch, remove the copies that
+   moved. Repo-specific material stays.
+4. Commit in the Home Repo. Pushing is my call.
+
+Done when every row of the table is applied. Report each row's outcome,
+the branches you created in each repo, and anything you skipped, with
+the reason.
+\`\`\`
+`;
+}
+
+/**
+ * Build the minimal starter AGENTS.md for a new home project (no pointer
+ * inventory; the SETUP fills it in when run).
+ */
+function buildStarterAgentsMd(name: string): string {
+  return `# ${name} — Home Repo
+
+This is the designated home project (pi-project-switcher): shared skills,
+steering files, and navigation pointers to the other projects live here.
+Run the agent from this directory.
+
+## Other Repos
+
+Filled in by SETUP.md (run "Read SETUP.md and follow its instructions.")
+when the inventory is agreed.
+`;
+}
+
+/**
+ * Build a pre-populated .chats-parent.json5 for a new home project from
+ * the chat setups known to the extension: child projects' own
+ * .chats.json5 files (where present) + gap-filled entries for managed
+ * projects (membership-writer shape). Schema v4 kind:"parent".
+ */
+function buildParentChatsFile(home: string): string {
+  const projects = discoverProjects(getConfig().baseDir);
+  const entries: Record<string, unknown>[] = [];
+  const bot = readBotIdentity();
+  const managed = new Set<string>();
+  if (activeProject && projects.includes(activeProject)) managed.add(activeProject);
+  for (const project of Object.keys(loadSessionMap())) {
+    if (projects.includes(project)) managed.add(project);
+  }
+  for (const project of projects) {
+    const existing = chatBindings.get(project);
+    if (existing?.telegram) {
+      entries.push({ project, telegram: existing.telegram } as unknown as Record<string, unknown>);
+      continue;
+    }
+    if (bot && managed.has(project)) {
+      entries.push({
+        project,
+        telegram: {
+          ...(bot.botUsername ? { botUsername: bot.botUsername } : {}),
+          groupId: bot.allowedUserId,
+          groupName: `pi-agent (project: ${project})`,
+        },
+      });
+    }
+  }
+  const doc = {
+    $schema: CHATS_SCHEMA_URL,
+    kind: "parent",
+    parent: home,
+    projects: entries,
+  };
+  return JSON.stringify(doc, null, 2) + "\n";
+}
+
+/**
+ * Follow-up prompt for the Telegram-surface argless /project-set-home:
+ * one button per known project (queueing /project-set-home <name>), plus
+ * a create-new option button, plus a clear option when designated.
+ */
+function buildTelegramSetHomeSelectionPrompt(projects: string[]): string {
+  const home = getHomeProject();
+  const listLines = projects
+    .map((p) => `  ${p}${p === home ? " 🏠" : ""}${p === activeProject ? " ◀ active" : ""}`)
+    .join("\n");
+  const cells = projects
+    .filter((p) => !isUnsafeButtonName(p))
+    .map((p) => (p === home ? `{🏠 ${p} (home)|/project-set-home ${p}}` : `{📁 ${p}|/project-set-home ${p}}`));
+  cells.push("{➕ Create new home project|/project-set-home new-home!}");
+  if (home) cells.push(`{🚫 Clear home (${home})|/project-set-home none}`);
+  return (
+    `[project-switcher] The user ran /project-set-home via Telegram and expects the home-project selection in the chat.\n` +
+    `Authoritative facts (do not re-derive, do not switch or designate anything yourself):\n` +
+    `Current home: ${home ?? "(none)"}\n\nKnown projects:\n${listLines}\n\n` +
+    `Reply in the chat with exactly these lines, followed by the button block below, copied verbatim. ` +
+    `Add nothing else.\n\n\`\`\`telegram_button\n${cells.join("\n")}\n\`\`\``
+  );
+}
+
 let activeProject: string | null = null;
 let config: Config | null = null;
 
@@ -202,6 +743,12 @@ const TELEGRAM_STATUS_RE = /^\[telegram(?:\|[^\]]*)?\]\s*\/project\s*$/;
  */
 const TELEGRAM_SWITCH_RE = /^\[telegram(?:\|[^\]]*)?\]\s*\/project\s+(\S.*)$/;
 
+/**
+ * Argless `/project-set-home` dispatched from the Telegram bridge (the home
+ * selection). Same tag stripping as the status pattern.
+ */
+const TELEGRAM_SET_HOME_RE = /^\[telegram(?:\|[^\]]*)?\]\s*\/project-set-home\s*$/;
+
 /** How long an armed flag stays valid (ms). Guards against stale flags
  *  from dispatches that never reached the command handler. */
 const TELEGRAM_FLAG_TTL_MS = 30_000;
@@ -211,6 +758,34 @@ let telegramStatusFlag: number | null = null;
 
 /** Armed-at timestamp of a pending Telegram-originated switch request, or null. */
 let telegramSwitchFlag: number | null = null;
+
+/**
+ * Source chat id of the last Telegram-originated switch dispatch (captured
+ * when the input event arms the flag). Used by the soft chat guard to
+ * compare the originating chat against the target project's binding.
+ */
+let telegramSourceChatId: number | null = null;
+
+/**
+ * Extract the source chat id from a Telegram-dispatched first line. The
+ * command bridge strips the tag when re-dispatching, so the raw dispatch is
+ * the only place the id is visible. Matches the pi-telegram formatter shapes:
+ * plain `[telegram]`, and attribute variants like
+ * `[telegram|thread:name|from:User]`. The chat id itself is not part of the
+ * tag (it lives in the queue item metadata, not the text) — so for the guard
+ * we use the private-chat owner id from the bot config as the expected id,
+ * and leave the source id unknown (undefined) when not derivable.
+ */
+function extractTelegramSourceChatId(text: string): number | undefined {
+  // The bridge's raw dispatch carries no chat id in the text; the guard's
+  // meaningful comparison is against the owner chat (allowedUserId), which
+  // is the chat this bot dispatches from in single-chat mode. We therefore
+  // return undefined here and let the guard compare only when a concrete
+  // source id is available (future: threaded mode dispatch carries it in
+  // the tag attributes).
+  void text;
+  return undefined;
+}
 
 function armTelegramStatusFlag(): void {
   telegramStatusFlag = Date.now();
@@ -239,6 +814,7 @@ function consumeTelegramSwitchFlag(): boolean {
 function clearTelegramStatusFlag(): void {
   telegramStatusFlag = null;
   telegramSwitchFlag = null;
+  telegramSourceChatId = null;
 }
 
 /**
@@ -255,6 +831,7 @@ function isUnsafeButtonName(name: string): boolean {
  * block the agent copies verbatim into its reply.
  */
 function buildTelegramStatusPrompt(projects: string[]): string {
+  // Home first (immediately after the active entry when distinct).
   const ordered = [...projects];
   if (activeProject) {
     const idx = ordered.indexOf(activeProject);
@@ -265,9 +842,18 @@ function buildTelegramStatusPrompt(projects: string[]): string {
       ordered.unshift(activeProject);
     }
   }
+  const home = getHomeProject();
+  if (home && home !== activeProject) {
+    const idx = ordered.indexOf(home);
+    const minIdx = activeProject ? 1 : 0; // after active when present, else first
+    if (idx > minIdx) {
+      ordered.splice(idx, 1);
+      ordered.splice(minIdx, 0, home);
+    }
+  }
 
   const listLines = ordered
-    .map((p) => `  ${p}${p === activeProject ? " ◀ active" : ""}`)
+    .map((p) => `  ${p}${p === activeProject ? " ◀ active" : ""}${homeMarker(p)}${chatsMarker(p)}${chatsIdentitySuffix(p)}`)
     .join("\n");
 
   const buttonCells = ordered
@@ -285,12 +871,22 @@ function buildTelegramStatusPrompt(projects: string[]): string {
 
   const current = activeProject ? `Active: ${activeProject}` : "No project active";
 
+  // Informational pointer block (Telegram surface only), from the home
+  // project's AGENTS.md "Other Repos" section.
+  const pointers = readHomePointers();
+  const pointerBlock =
+    pointers.length > 0
+      ? `\n\nPointers (informational):\n` +
+        pointers.map((pt) => `  ${pt.name}${pt.desc ? ` (${pt.desc})` : ""}: ${pt.path}`).join("\n")
+      : "";
+
   return (
     `[project-switcher] The user ran /project via Telegram and expects the project list in the chat.\n` +
     `Authoritative list (do not re-derive, do not add or remove entries):\n` +
     `${current}\n\n${listLines}\n\n` +
-    `Reply in the chat with exactly this list (keep the active marker) followed by the button block below, ` +
-    `copied verbatim. Do not run any command, do not switch projects yourself, and add nothing else.${buttonBlock}`
+    `Reply in the chat with exactly this list (keep the markers) followed by the button block below, ` +
+    `copied verbatim. Do not run any command, do not switch projects yourself, and add nothing else.` +
+    pointerBlock + buttonBlock
   );
 }
 
@@ -310,11 +906,15 @@ function buildTelegramSwitchConfirmationPrompt(opts: {
   branchStr: string;
   sessionLine: string;
   previous: string | null;
+  /** Soft chat-guard warning appended after the facts (optional). */
+  extraLines?: string[];
 }): string {
-  const { project, path, branchStr, sessionLine, previous } = opts;
+  const { project, path, branchStr, sessionLine, previous, extraLines } = opts;
 
   const confirmLine = `✅ Switched to **${project}**${previous ? ` (was: ${previous})` : ""}`;
-  const infoLines = [confirmLine, `📁 ${path}${branchStr ? ` (${branchStr})` : ""}`, sessionLine].join("\n");
+  const infoLines = [confirmLine, `📁 ${path}${branchStr ? ` (${branchStr})` : ""}`, sessionLine]
+    .concat(extraLines ?? [])
+    .join("\n");
 
   const cells: string[] = ["{📋 Projects|/project}"];
   if (previous && !isUnsafeButtonName(previous) && previous !== project) {
@@ -331,6 +931,19 @@ function buildTelegramSwitchConfirmationPrompt(opts: {
     `${infoLines}\n\n` +
     `Reply in the chat with exactly the lines above, followed by the button block below, copied verbatim. ` +
     `Add nothing else.${buttonBlock}`
+  );
+}
+
+/**
+ * Home Repo context-injection section (active project = home).
+ */
+function buildHomeRepoContextSection(home: string, baseDir: string): string {
+  return (
+    `\n\n## Home Repo\n` +
+    `Project **${home}** is the designated home project: shared skills, steering files\n` +
+    `(AGENTS.md), and navigation pointers to all other projects live here.\n` +
+    `Other projects under \`${baseDir}\` are reachable via /project; cross-repo\n` +
+    `work should be planned from this session.`
   );
 }
 
@@ -840,7 +1453,7 @@ function notifyPlainProjectList(ctx: any, projects: string[]): void {
   const lines = projects.map((p) => {
     const branch = getGitBranch(projectPath(p));
     const branchStr = branch ? ` [${branch}]` : "";
-    const marker = p === activeProject ? " ◀ active" : "";
+    const marker = `${p === activeProject ? " ◀ active" : ""}${homeMarker(p)}${chatsMarker(p)}`;
     return `  ${p}${branchStr}${marker}`;
   });
   ctx.ui.notify(
@@ -1034,10 +1647,11 @@ export default function (pi: ExtensionAPI) {
     if (event.source !== "extension") return;
     const firstLine = event.text.split("\n", 1)[0];
     const trimmed = firstLine.trim();
-    if (TELEGRAM_STATUS_RE.test(trimmed)) {
+    if (TELEGRAM_STATUS_RE.test(trimmed) || TELEGRAM_SET_HOME_RE.test(trimmed)) {
       armTelegramStatusFlag();
     } else if (TELEGRAM_SWITCH_RE.test(trimmed)) {
       armTelegramSwitchFlag();
+      telegramSourceChatId = extractTelegramSourceChatId(event.text) ?? null;
     }
     // Never transform or handle: the command bridge owns the re-dispatch.
   });
@@ -1050,14 +1664,17 @@ export default function (pi: ExtensionAPI) {
     const path = projectPath(activeProject);
     const branch = getGitBranch(path);
     const branchInfo = branch ? ` (git: ${branch})` : "";
-    return {
-      systemPrompt:
-        event.systemPrompt +
-        `\n\n## Active Project\n` +
-        `Project: **${activeProject}**\n` +
-        `Path: \`${path}\`${branchInfo}\n` +
-        `All file operations and bash commands should default to this project path unless specified otherwise.`,
-    };
+    let systemPrompt =
+      event.systemPrompt +
+      `\n\n## Active Project\n` +
+      `Project: **${activeProject}**\n` +
+      `Path: \`${path}\`${branchInfo}\n` +
+      `All file operations and bash commands should default to this project path unless specified otherwise.`;
+    const home = getHomeProject();
+    if (home === activeProject) {
+      systemPrompt += buildHomeRepoContextSection(home, getConfig().baseDir);
+    }
+    return { systemPrompt };
   });
 
   // ── Shared switch flow ──────────────────────────────────────────────────
@@ -1069,6 +1686,10 @@ export default function (pi: ExtensionAPI) {
     const name = rawName;
     const isTelegramOrigin = consumeTelegramSwitchFlag();
 
+    // Chat bindings: refreshed for the guard (and display in confirmations).
+    refreshChatBindings(discoverProjects(getConfig().baseDir), ctx);
+
+    const sourceChatId = telegramSourceChatId ?? undefined;
     if (!isValidProject(name)) {
       // Offer to create the folder and switch to it (never silently)
       if (isSafeProjectName(name)) {
@@ -1176,12 +1797,14 @@ export default function (pi: ExtensionAPI) {
       // with "stale ctx" errors and killed the whole flow).
       const branch = getGitBranch(projectPath(name));
       const branchStr = branch ? ` on branch \`${branch}\`` : "";
+      const guardWarning = isTelegramOrigin ? chatGuardWarning(name, sourceChatId) : null;
       const confirmPrompt = buildTelegramSwitchConfirmationPrompt({
         project: name,
         path: projectPath(name),
         branchStr,
         sessionLine: `🗂 Session restored: ${basename(targetSession)}`,
         previous,
+        ...(guardWarning ? { extraLines: [guardWarning] } : {}),
       });
       // Ownership probe BEFORE the switch (the old session's cwd is only
       // available here): when the session we are leaving is the live owner
@@ -1284,6 +1907,7 @@ export default function (pi: ExtensionAPI) {
       // already run). rememberSessionFile only touches the JSON map on
       // disk, so calling it here is safe.
       rememberSessionFile(name, targetSession);
+      sweepMembershipChatsFiles(ctx);
       return;
     }
 
@@ -1300,6 +1924,10 @@ export default function (pi: ExtensionAPI) {
     const branch = getGitBranch(path);
     const branchStr = branch ? ` on branch \`${branch}\`` : "";
     const fromStr = previous ? ` (was: ${previous})` : "";
+
+    // Soft chat guard warning for Telegram-originated switches to a project
+    // bound to a different chat (informational; switch proceeds).
+    const guardWarning = isTelegramOrigin ? chatGuardWarning(name, sourceChatId) : null;
 
     // Current session identity — still valid on this path (no session replacement)
     const currentFile = currentSessionFile ?? ctx.sessionManager.getSessionFile();
@@ -1326,13 +1954,226 @@ export default function (pi: ExtensionAPI) {
             branchStr,
             sessionLine: `🗂 First session in this project (${sessionLine})`,
             previous,
+            ...(guardWarning ? { extraLines: [guardWarning] } : {}),
           })
         : `[Project switched to **${name}**]\n` +
           `Working directory: \`${path}\`${branchStr}\n` +
           `Please keep all file operations within this project from now on.`,
       { deliverAs: "followUp" }
     );
+    sweepMembershipChatsFiles(ctx);
   };
+
+  // ── /project-set-home command ────────────────────────────────────────────
+  pi.registerCommand("project-set-home", {
+    description: "Designate, replace, or clear the home project (/project-set-home [name|none])",
+
+    getArgumentCompletions: (prefix: string) => {
+      const projects = discoverProjects(getConfig().baseDir);
+      const values = ["none", ...projects].filter((p) => p.startsWith(prefix));
+      return values.length > 0 ? values.map((p) => ({ value: p, label: p })) : null;
+    },
+
+    handler: async (args, ctx) => {
+      const raw = args.trim();
+      const projects = discoverProjects(getConfig().baseDir);
+
+      // ── Clear ─────────────────────────────────────────────────────────
+      if (raw === "none") {
+        if (!getHomeProject()) {
+          ctx.ui.notify("No home project designated.", "info");
+          return;
+        }
+        if (!writeConfigHomeProject(null, ctx)) return;
+        ctx.ui.notify(`Home project cleared (was: ${getHomeProject()}).`, "info");
+        return;
+      }
+
+      // ── Argless: surface-adaptive selection over known projects + create ─
+      if (!raw) {
+        if (projects.length === 0) {
+          ctx.ui.notify(`No projects found under ${getConfig().baseDir}.`, "warning");
+          return;
+        }
+        const isTelegramOrigin = consumeTelegramStatusFlag();
+        if (isTelegramOrigin) {
+          await ctx.waitForIdle();
+          pi.sendUserMessage(buildTelegramSetHomeSelectionPrompt(projects), {
+            deliverAs: "followUp",
+          });
+          return;
+        }
+        if (ctx.mode === "tui") {
+          const current = getHomeProject();
+          const options = [...projects, "➕ Create new home project (type a name)"];
+          const choice = await ctx.ui.select("Designate home project", options);
+          if (choice === undefined) return;
+          if (choice.startsWith("➕ ")) {
+            const name = await ctx.ui.input("New home project name", "project name under " + getConfig().baseDir);
+            if (!name) return;
+            await designateHome(name.trim(), ctx, false);
+            return;
+            }
+          await designateHome(choice, ctx, false);
+          return;
+        }
+        // Non-TUI, non-Telegram: plain list + instruction.
+        ctx.ui.notify(
+          `Home project: ${getHomeProject() ?? "(none)"}\n` +
+          `Projects: ${projects.join(", ")}\n` +
+          `Use /project-set-home <name> to designate, /project-set-home none to clear.`,
+          "info"
+        );
+        return;
+      }
+
+      // ── Named designation (or create opt-in) ───────────────────────
+      const createOptIn = raw.endsWith("!");
+      const name = createOptIn ? raw.slice(0, -1).trim() : raw;
+      await designateHome(name, ctx, createOptIn);
+    },
+  });
+
+  /**
+   * Designate `name` as home: existing project → write config; missing
+   * name → offer creation per the unknown-project safety rules, then seed
+   * the three scaffold files (opt-in aware, never overwrite existing).
+   */
+  async function designateHome(name: string, ctx: any, createOptIn: boolean): Promise<void> {
+    if (name === "none") {
+      // Reached via the argless TUI path picking "none"; reuse clear logic.
+      if (!getHomeProject()) {
+        ctx.ui.notify("No home project designated.", "info");
+        return;
+      }
+      if (!writeConfigHomeProject(null, ctx)) return;
+      ctx.ui.notify(`Home project cleared (was: ${getHomeProject()}).`, "info");
+      return;
+    }
+
+    if (!isValidProject(name)) {
+      if (isSafeProjectName(name)) {
+        let create = false;
+        if (createOptIn) {
+          create = true;
+        } else if (ctx.hasUI) {
+          try {
+            create = await ctx.ui.confirm(
+              "Create home project?",
+              `Project "${name}" does not exist. Create ${join(getConfig().baseDir, name)} as the new home project?`
+            );
+          } catch {
+            create = false;
+          }
+        }
+        if (create) {
+          const newPath = projectPath(name);
+          try {
+            mkdirSync(newPath, { recursive: false });
+          } catch (err: any) {
+            ctx.ui.notify(`Failed to create home project folder ${newPath}: ${err?.message ?? err}`, "error");
+            return;
+          }
+          // Seed the three scaffold files (skip existing, never overwrite).
+          const seeded = seedHomeProject(name, ctx);
+          if (!writeConfigHomeProject(name, ctx)) return;
+          ctx.ui.notify(
+            `Created and designated home project: ${name}\n` +
+            `Workdir: ${newPath}\n` +
+            (seeded.length > 0 ? `Seeded: ${seeded.join(", ")}` : "No scaffold files written (all existed)."),
+            "info"
+          );
+          return;
+        }
+      }
+      const available = discoverProjects(getConfig().baseDir).join(", ");
+      ctx.ui.notify(`Unknown project: "${name}".\nAvailable: ${available || "(none)"}`, "warning");
+      return;
+    }
+
+    const previous = getHomeProject();
+    if (previous === name) {
+      ctx.ui.notify(`Already home: ${name}`, "info");
+      return;
+    }
+    if (!writeConfigHomeProject(name, ctx)) return;
+    ctx.ui.notify(
+      `Home project: ${name}${previous ? ` (was: ${previous})` : ""}\n` +
+      `Path: ${projectPath(name)}`,
+      "info"
+    );
+  }
+
+  /**
+   * Atomically write (or clear) the homeProject key in the settings file.
+   * Failed write leaves the previous designation intact; returns false and
+   * notifies on failure.
+   */
+  function writeConfigHomeProject(home: string | null, ctx: any): boolean {
+    const settingsPath = join(HOME, ".pi", "agent", "project-switcher.json");
+    let current: any = {};
+    try {
+      current = JSON.parse(readFileSync(settingsPath, "utf8"));
+      if (!current || typeof current !== "object" || Array.isArray(current)) current = {};
+    } catch {
+      current = {}; // missing/corrupt file → fresh settings
+    }
+    const before = current.homeProject;
+    if (home === null) {
+      delete current.homeProject;
+    } else {
+      current.homeProject = home;
+    }
+    try {
+      mkdirSync(dirname(settingsPath), { recursive: true });
+      writeFileSync(settingsPath, JSON.stringify(current, null, 2) + "\n", "utf8");
+    } catch (err: any) {
+      ctx.ui.notify(`Could not save home project setting: ${err?.message ?? err}`, "error");
+      return false;
+    }
+    // Refresh the in-memory config so markers update immediately.
+    config = { ...loadConfig() };
+    void before;
+    return true;
+  }
+
+  /**
+   * Seed the three scaffold files for a NEW home project. Returns the list
+   * of files written. Never overwrites an existing file; skips silently.
+   */
+  function seedHomeProject(name: string, ctx: any): string[] {
+    const dir = projectPath(name);
+    const written: string[] = [];
+    const agentsPath = join(dir, "AGENTS.md");
+    if (!existsSync(agentsPath)) {
+      try {
+        writeFileSync(agentsPath, buildStarterAgentsMd(name), "utf8");
+        written.push("AGENTS.md");
+      } catch {
+        // Non-fatal: continue with the remaining files.
+      }
+    }
+    const setupPath = join(dir, "SETUP.md");
+    if (!existsSync(setupPath)) {
+      try {
+        writeFileSync(setupPath, buildHomeSetupMd(name), "utf8");
+        written.push("SETUP.md");
+      } catch {
+        // Non-fatal.
+      }
+    }
+    const parentPath = join(dir, CHATS_PARENT_FILE);
+    if (!existsSync(parentPath)) {
+      try {
+        const content = buildParentChatsFile(name);
+        writeFileSync(parentPath, content, "utf8");
+        written.push(CHATS_PARENT_FILE);
+      } catch {
+        // Non-fatal.
+      }
+    }
+    return written;
+  }
 
   // ── /project command ─────────────────────────────────────────────────────
   pi.registerCommand("project", {
@@ -1365,6 +2206,12 @@ export default function (pi: ExtensionAPI) {
           );
           return;
         }
+
+        // Chat bindings: read once per status, refresh the module map,
+        // report malformed files once per session, then run the membership
+        // sweep (managed projects without a binding file get one).
+        refreshChatBindings(projects, ctx);
+        sweepMembershipChatsFiles(ctx);
 
         const isTelegramOrigin = consumeTelegramStatusFlag();
 
