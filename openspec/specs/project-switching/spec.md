@@ -66,6 +66,9 @@ When the named project does not exist under the base directory, the command SHAL
 
 - **WHEN** the user runs `/project doesnotexist` on a non-dialog surface without the `!` opt-in
 - **THEN** an error is shown and the active project remains unchanged
+- **AND** when the switch was dispatched from the Telegram bridge, the chat
+  additionally receives an ask-back (per the Telegram Unknown-Project
+  Ask-Back requirement) offering creation via the explicit opt-in
 
 #### Scenario: Unknown project on non-dialog surface without opt-in
 
@@ -322,6 +325,52 @@ affects the switch result.
 - **THEN** it is sent exclusively through the fresh `withSession` context
   of the new runtime; the invalidated pre-switch `pi`/context objects are
   never used
+
+### Requirement: Telegram Unknown-Project Ask-Back
+
+When `/project <name>` dispatched from the Telegram bridge targets a
+project that does not exist, the extension SHALL deliver an ask-back to
+the Telegram chat instead of a dead-end warning: a follow-up agent turn
+whose reply states that the project does not exist yet, names the folder
+that the explicit create opt-in would create, and offers — for names
+that pass the path-safety and button-safety rules — a prompt button
+queueing `/project <name>!` (the documented explicit create opt-in),
+plus a small number of existing-project buttons as alternates. Unsafe
+names SHALL NOT receive a create button or a create hint (the safety
+rules of the Switching Projects requirement apply unchanged); nothing is
+created by the ask-back itself, and the active project remains
+unchanged.
+
+#### Scenario: Ask-back offers creation for a safe name
+
+- **WHEN** `/project foo` is dispatched from the Telegram bridge and
+  `~/dev/foo` does not exist and the name is safe
+- **THEN** the chat reply states that "foo" does not exist yet and names
+  the missing folder path
+- **AND** the reply contains a prompt button queuing `/project foo!`
+- **AND** no folder is created and the active project is unchanged
+
+#### Scenario: Ask-back never offers creation for an unsafe name
+
+- **WHEN** the requested name fails the path-safety rules (traversal,
+  separators, absolute, hidden)
+- **THEN** the reply contains no create button and no create hint
+- **AND** the plain unknown-project warning still reaches the local UI
+
+#### Scenario: Create button resolves through the existing opt-in path
+
+- **WHEN** the user taps the create button (or types `/project foo!`)
+- **THEN** the queued command executes the documented explicit-opt-in
+  creation and switch flow, confirmed in the chat per the Telegram
+  Switch Confirmation requirement
+- **AND** the ask-back does not re-arm (the opt-in suffix bypasses it)
+
+#### Scenario: Ask-back is bounded to the Telegram surface
+
+- **WHEN** an unknown project is requested from a native surface (TUI,
+  RPC without Telegram origin)
+- **THEN** no ask-back follow-up is sent and the local behavior is
+  unchanged
 
 ### Requirement: Telegram Switch Origin Detection
 

@@ -1270,7 +1270,7 @@ describe("telegram switch confirmation", () => {
     expect(last[1]).toEqual({ deliverAs: "followUp" });
   });
 
-  it("unknown project via telegram answers the chat and does not consume a switch twice", async () => {
+  it("unknown project via telegram asks back with a create offer instead of a dead end", async () => {
     makeProjects(["alpha"]);
     const { pi, recorded, handlers } = createFakePi();
     const { default: factory } = await loadExtension();
@@ -1283,7 +1283,36 @@ describe("telegram switch confirmation", () => {
 
     const calls = (pi.sendUserMessage as any).mock.calls;
     const last = calls[calls.length - 1];
-    expect(last[0]).toContain("Unknown project: missing");
+    // Ask-back: the chat gets the question, the exact folder, and a create
+    // button queueing the explicit opt-in — never a bare "unknown" warning.
+    expect(last[0]).toContain("does not exist yet");
+    expect(last[0]).toContain(join(baseDir, "missing"));
+    expect(last[0]).toContain("/project missing!");
+    expect(last[0]).toContain("```telegram_button");
+    // Nothing was created and no switch happened.
+    expect(existsSync(join(baseDir, "missing"))).toBe(false);
+    expect(recorded.sessionNames).toHaveLength(0);
+  });
+
+  it("unknown project via telegram with an unsafe name asks back without buttons", async () => {
+    makeProjects(["alpha"]);
+    const { pi, recorded, handlers } = createFakePi();
+    const { default: factory } = await loadExtension();
+    factory(pi);
+
+    await armSwitchFlag(handlers, "[telegram] /project ../evil");
+    const cmd = recorded.commands.find((c) => c.name === "project")!;
+    const ctx = createFakeCtx();
+    await cmd.options.handler("../evil", ctx);
+
+    const calls = (pi.sendUserMessage as any).mock.calls;
+    const last = calls[calls.length - 1];
+    expect(last[0]).toContain("does not exist yet");
+    // No CREATE button and no create hint for an unsafe name (existing-project
+    // buttons may still be offered — they are safe targets).
+    expect(last[0]).not.toContain("/project ../evil!");
+    expect(last[0]).not.toContain("Reply \"/project ../evil!\"");
+    expect(existsSync(join(baseDir, "evil"))).toBe(false);
   });
 
   it("cancelled switch via telegram informs the chat and rolls back", async () => {

@@ -959,6 +959,41 @@ function buildTelegramNoChangePrompt(text: string): string {
   );
 }
 
+/**
+ * Ask-back prompt for a Telegram-originated switch to a project that does
+ * not exist yet: the chat gets one question (with buttons) instead of a
+ * dead-end "unknown project" warning. Buttons queue the explicit create
+ * opt-in (`/project <name>!`) or a plain re-switch of an existing project,
+ * so the next turn never re-enters this ask-back. Unsafe names (button
+ * markup / path safety) never get buttons — the question names the exact
+ * folder the `!` opt-in would create so the typed fallback is still exact.
+ */
+function buildTelegramCreateAskBackPrompt(name: string, projects: string[]): string {
+  const folder = join(getConfig().baseDir, name);
+  const cells: string[] = [];
+  if (isSafeProjectName(name) && !isUnsafeButtonName(name)) {
+    cells.push(`{➕ Create "${name}" and switch|/project ${name}!}`);
+  }
+  for (const p of projects.slice(0, 4)) {
+    if (isUnsafeButtonName(p) || p === name) continue;
+    cells.push(`{📁 ${p}|/project ${p}}`);
+  }
+  const buttonBlock =
+    cells.length > 0
+      ? "\n\n```telegram_button\n" + cells.join("\n") + "\n```"
+      : "";
+  const createHint = isSafeProjectName(name)
+    ? ` Reply "/project ${name}!" (or tap the button) to create it.`
+    : ""; // unsafe name: creation cannot be offered at all
+  return (
+    `[project-switcher] The user ran /project ${name} via Telegram and the project does not exist yet.\n` +
+    `Reply in the chat with exactly this text, followed by the button block below, copied verbatim. ` +
+    `Add nothing else.\n\n` +
+    `🤔 Project "**${name}**" does not exist yet (no folder at \`${folder}\`).` +
+    createHint + buttonBlock
+  );
+}
+
 // ── Telegram transport ownership probe & re-arm ──────────────────────────────
 
 /**
@@ -1731,10 +1766,9 @@ export default function (pi: ExtensionAPI) {
         );
         if (isTelegramOrigin) {
           await ctx.waitForIdle();
-          pi.sendUserMessage(
-            buildTelegramNoChangePrompt(`⚠️ Unknown project: ${name} — no switch performed.`),
-            { deliverAs: "followUp" }
-          );
+          pi.sendUserMessage(buildTelegramCreateAskBackPrompt(name, discoverProjects(getConfig().baseDir)), {
+            deliverAs: "followUp",
+          });
         }
         return;
       }
